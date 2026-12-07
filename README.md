@@ -375,3 +375,18 @@ Kalan kâr = Fiyat/(1+KDV) − Fiyat × komisyon − Toplam maliyet
 ```
 
 Kargo listesi değişince `index.html` içindeki `ARAS` dizisini güncelleyin.
+
+---
+
+## 📊 Net durum ve kart borcu
+
+Kasa sekmesinin üstünde tek bakışta: kasadaki nakit, kredi kartı borcu, 31 gün içindeki planlı ödemeler, ortaklardan beklenen paylar ve **net durum**. Net eksideyse açık ve kişi başı düşen tutar gösterilir; her ortak için "toplam yatırması gereken" hesaplanır.
+
+```text
+Net = Nakit + Ortaklardan beklenen − Kart borcu − 31 gün içindeki ödemeler
+```
+
+- **Kart borcu** = ekstreye girmemiş kart harcamaları + elle girilen kart borcu. "Kart borcunu düzelt" ile bankadaki gerçek borç girilir; fark gider sayılmaz, ekstre ödenince sıfırlanır (ekstre silinirse geri gelir).
+- **Planlı ödemelerde yöntem:** Kredi kartı (vergi gibi) seçilirse ödendiğinde kasadan düşmez, kart borcuna eklenir ve ay sonu ekstresiyle kapanır. Kasa seçilirse eski davranış (ortak payları + kasadan ödeme).
+- **Tutar her ay değişir:** tutar boş bırakılabilir, kartında "tutar bekleniyor" görünür; tutar girilince hesaba katılır. Tekrarlayan kalemde sonraki ay yine boş açılır.
+- **Ortak para yatırdı:** "Bekleyen paylarına dağıt" işaretliyse para o ortağın en eski bekleyen paylarını sırayla kapatır, artan kasaya genel yatırım olarak girer.
