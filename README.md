@@ -357,3 +357,21 @@ const app = initializeApp({
 Firestore Security Rules içerisinde uygulamayı kullanmasına izin verilen kullanıcıların yetkilendirilmesi gerekir.
 
 Uygulamanın kendisi, Firestore'dan veri okun
+
+---
+
+## 🧮 Ürün fiyat hesaplayıcı (Trendyol)
+
+Ürünler sekmesinde her ürün için:
+
+- **Üretim:** baskı süresi (saat), makine saat ücreti, elektrik saat ücreti ve fire (%). Fire malzeme toplamına uygulanır.
+- **Kargo (Aras, KDV hariç):** kutu en/boy/yükseklik (cm) ve ağırlık (kg) girilir. Desi = en×boy×yükseklik/3000; ağırlıkla büyük olan alınıp yukarı yuvarlanır. "Desi (elle)" doluysa o kullanılır. Fiyatlar 5 Ekim 2026 Trendyol anlaşmalı Aras listesinden (0–500 desi) gelir; 100 desi ve üzerine ağır kargo ek bedeli eklenir.
+- **Trendyol komisyonu (%):** KDV dahil satış fiyatı üzerinden hesaplanır.
+
+```text
+Toplam maliyet = Malzeme + Fire + Makine + Elektrik + Kargo
+Önerilen fiyat (KDV dahil) = Toplam maliyet × (1 + kâr %) / (1/(1+KDV) − komisyon)
+Kalan kâr = Fiyat/(1+KDV) − Fiyat × komisyon − Toplam maliyet
+```
+
+Kargo listesi değişince `index.html` içindeki `ARAS` dizisini güncelleyin.
