@@ -215,7 +215,8 @@ function buildImport(name,parsed){
     const pre=od&&r.date<od;
     if(S.ledger.some(e=>e.src===c.src)){c.st="dup";c.on=false}
     else if(pre&&!["income","expense"].includes(c.kind)){c.st="pre";c.on=false}
-    else if(S.ledger.some(e=>!e.src&&e.date===r.date&&Math.abs(e.amount-c.amount)<0.01&&e.kind===c.kind)){c.st="similar";c.on=false}
+    else if(c.kind==="cardpay"&&S.ledger.some(e=>e.kind==="cardpay"&&!e.src&&Math.abs(e.amount-c.amount)<0.01&&Math.abs(new Date(e.date)-new Date(r.date))<=10*864e5)){c.st="closed";c.on=false}
+    else if(S.ledger.some(e=>!e.src&&!e.pending&&e.date===r.date&&Math.abs(e.amount-c.amount)<0.01&&e.kind===c.kind)){c.st="similar";c.on=false}
     else c.st=pre?"hist":"new";
     return c});
   imp={name,type:parsed.type,meta:parsed.meta,rows}}
@@ -228,7 +229,7 @@ function vImport(){
   const up=`<div class="card"><h2>Banka dosyası yükle</h2><div class="row"><label>Enpara Şirketim hesap özeti veya kredi kartı ekstresi (PDF)<input id="bf" type="file" accept="application/pdf,.pdf"></label></div>
   <p class="mu">Dosya bilgisayarınızda okunur, hiçbir yere gönderilmez. Satırları kaydetmeden önce kontrol edebilirsiniz; daha önce aktarılan satırlar atlanır.</p></div>`;
   if(!imp)return up;
-  const STL={new:'<span class="gr">yeni</span>',hist:'<span class="mu">açılıştan önce · sadece raporda</span>',pre:'<span class="mu">açılış bakiyesinde zaten var</span>',dup:'<span class="mu">daha önce aktarıldı</span>',similar:'<span class="rd">benzer kayıt var, kontrol et</span>'};
+  const STL={new:'<span class="gr">yeni</span>',hist:'<span class="mu">açılıştan önce · sadece raporda</span>',pre:'<span class="mu">açılış bakiyesinde zaten var</span>',dup:'<span class="mu">daha önce aktarıldı</span>',similar:'<span class="rd">benzer kayıt var, kontrol et</span>',closed:'<span class="mu">ay sonu kapanışında zaten kaydedildi</span>'};
   const kinds=imp.type==="card"?[["expense","Gider (kart)"],["income","İade (kart)"]]:[["deposit","Ortak yatırımı"],["withdraw","Ortak çekişi"],["income","Gelir"],["expense","Gider"],["cardpay","Kart borcu ödemesi"]];
   const sel=imp.rows.filter(r=>r.on&&r.st!=="dup");
   let check="";
@@ -243,7 +244,7 @@ function vImport(){
   ${imp.rows.map((r,i)=>`<tr${r.st==="dup"?' class="mu"':""}><td><input type="checkbox" data-ir="${i}" data-if="on" ${r.on?"checked":""} ${r.st==="dup"?"disabled":""}><td>${esc(r.date)}<td style="max-width:280px">${esc(r.desc)}
   <td><select data-ir="${i}" data-if="kind">${kinds.map(([v,l])=>`<option value="${v}" ${r.kind===v?"selected":""}>${l}</option>`).join("")}</select>
   <td>${r.kind==="deposit"||r.kind==="withdraw"?`<select data-ir="${i}" data-if="partner">${P.map(p=>`<option ${r.partner===p?"selected":""}>${p}</option>`).join("")}</select>`:r.kind==="cardpay"?'<span class="mu">—</span>':`<input data-ir="${i}" data-if="category" list="catlist3" value="${esc(r.category||"")}" style="width:150px">`}
-  <td class="n ${r.kind==="expense"||r.kind==="withdraw"||r.kind==="cardpay"?"rd":"gr"}">${fmt(r.amount)}<td>${STL[r.st]||""}</tr>`).join("")}</table>
+  <td class="n ${r.kind==="expense"||r.kind==="withdraw"||r.kind==="cardpay"?"rd":"gr"}">${fmt(r.amount)}<td>${STL[r.st]||""}${r.kind==="deposit"&&r.st==="new"&&pendingSum(r.partner)>0?`<br><span class="gr">bekleyen payı (${fmt(pendingSum(r.partner))}) kapatır</span>`:""}</tr>`).join("")}</table>
   <datalist id="catlist3">${cats().map(c=>`<option value="${esc(c)}">`).join("")}</datalist>
   <p class="mu">"Açılıştan önce" satırlar bakiyeyi değiştirmez, sadece Gelir / Gider raporuna girer. Değiştirdiğiniz kategoriler kural olarak hatırlanır.</p>
   <p><button class="b" data-a="impSave">Seçili ${sel.length} satırı kaydet</button> <button class="g" data-a="impCancel">Vazgeç</button></p></div>`;
@@ -459,7 +460,14 @@ const A={
     if(!confirm(rows.length+" satır kaydedilsin mi?"))return;
     const learn={};for(const r of rows)if(r.key&&(r.kind==="income"||r.kind==="expense")&&r.category&&r.category!==r.auto)learn[r.key]=r.category;
     const cur=imp;imp=null;
-    for(const r of rows){if(S.ledger.some(e=>e.src===r.src))continue;await A.addLe(impEntry(r,cur.type))}
+    const pend={};P.forEach(p=>pend[p]=pendings(p).map(x=>({...x})));
+    for(const r of rows){if(S.ledger.some(e=>e.src===r.src))continue;const e=impEntry(r,cur.type);
+      if(e.kind!=="deposit"||e.hist){await A.addLe(e);continue}
+      let left=e.amount,tag=e.src;
+      for(const x of pend[e.partner]||[]){if(left<=0.005||x.amount<=0.005)continue;
+        if(left>=x.amount-0.005){await updateDoc(doc(db,"ledger",x.id),{pending:false,date:e.date,src:tag||x.src||null});tag=null;left=round(left-x.amount);x.amount=0}
+        else{await updateDoc(doc(db,"ledger",x.id),{amount:round(x.amount-left)});await A.addLe({...e,amount:round(left),grp:x.grp||null,src:tag});tag=null;x.amount=round(x.amount-left);left=0}}
+      if(left>0.005)await A.addLe({...e,amount:round(left),src:tag||e.src+"+"})}
     if(Object.keys(learn).length)await setDoc(doc(db,"company","info"),{rules:{...(cd().rules||{}),...learn}},{merge:true});
     let msg=rows.length+" satır kaydedildi.";
     if(cur.type==="bank"&&cur.meta.closing!=null){const to=cur.meta.to||rows.at(-1).date,od=openDate();if(!od||to>=od){const d=round(cur.meta.closing-kasaAt(to));
