@@ -238,6 +238,7 @@ Firebase modülleri Google'ın CDN'i üzerinden kullanılmaktadır.
 Uygulama aşağıdaki Firestore koleksiyonlarını kullanır:
 
 ```text
+ledger
 expenses
 movements
 txns
@@ -378,15 +379,25 @@ Kargo listesi değişince `index.html` içindeki `ARAS` dizisini güncelleyin.
 
 ---
 
-## 📊 Net durum ve kart borcu
+## 📒 Kasa, kart ve Gelir / Gider (defter yapısı)
 
-Kasa sekmesinin üstünde tek bakışta: kasadaki nakit, kredi kartı borcu, 31 gün içindeki planlı ödemeler, ortaklardan beklenen paylar ve **net durum**. Net eksideyse açık ve kişi başı düşen tutar gösterilir; her ortak için "toplam yatırması gereken" hesaplanır.
+Bütün para hareketleri tek bir `ledger` koleksiyonunda tutulur; ekranlar bu kayıtlardan hesaplanır.
 
-```text
-Net = Nakit + Ortaklardan beklenen − Kart borcu − 31 gün içindeki ödemeler
-```
+| Tür | Kasa | Kart borcu | Gelir/Gider raporu |
+|---|---|---|---|
+| Gider (kart) | — | + | gider |
+| Gider (kasa) | − | — | gider |
+| Gider (ortak / ortaklar cebinden) | — | — | gider, ortağın katkısına yazılır |
+| Gelir (kasa) | + | — | gelir |
+| Ortak yatırımı | + | — | — |
+| Ortak çekişi | − | — | — |
+| Kart borcu ödemesi (ay sonu kapanışı) | − | − | — |
+| Düzeltme | ± | ± | — |
 
-- **Kart borcu** = ekstreye girmemiş kart harcamaları + elle girilen kart borcu. "Kart borcunu düzelt" ile bankadaki gerçek borç girilir; fark gider sayılmaz, ekstre ödenince sıfırlanır (ekstre silinirse geri gelir).
-- **Planlı ödemelerde yöntem:** Kredi kartı (vergi gibi) seçilirse ödendiğinde kasadan düşmez, kart borcuna eklenir ve ay sonu ekstresiyle kapanır. Kasa seçilirse eski davranış (ortak payları + kasadan ödeme).
-- **Tutar her ay değişir:** tutar boş bırakılabilir, kartında "tutar bekleniyor" görünür; tutar girilince hesaba katılır. Tekrarlayan kalemde sonraki ay yine boş açılır.
-- **Ortak para yatırdı:** "Bekleyen paylarına dağıt" işaretliyse para o ortağın en eski bekleyen paylarını sırayla kapatır, artan kasaya genel yatırım olarak girer.
+- **Kasa & Kart:** net durum, ay sonu kapanışı, ortaklar tablosu (toplam katkı, ortalamaya göre fark, beklenen yatırımlar), bakiye düzeltme ve hareket listesi.
+- **Ay sonu kapanışı:** ödenen ekstre tutarı girilir; kart borcu kapanır, kasadaki para kullanılır, eksik kısım her ortağa "beklenen yatırım" olarak yazılır. Ortak parayı yatırınca işaretlenir. Kapanıştaki herhangi bir kayıt silinirse kapanışın tamamı geri alınır.
+- **Gelir / Gider:** sadece gelir ve giderler; kategori, ödeme yolu ve dekont linki. Aylık özet ve kategori dağılımı.
+- **Gelecek ödemeler:** kart veya kasa ile ödenen, sabit ya da her ay değişen tutarlı tekrarlayan ödemeler. "Ödendi" deyince gider kaydı oluşur.
+- **Taşıma:** eski kayıtlar (movements, expenses, txns, statements) silinmez. Kasa & Kart sekmesindeki önizlemeden açılış bakiyeleri, ortak katkıları ve bekleyen paylar kontrol edilip onaylanınca yeni yapıya alınır; eski gelir/giderler rapor geçmişi olarak (bakiyeyi etkilemeden) kopyalanır.
+- **Firestore kuralı:** `ledger` koleksiyonu için okuma/yazma izni gerekir (diğer koleksiyonlarla aynı koşul).
+
