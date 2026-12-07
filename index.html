@@ -139,6 +139,123 @@ const cats=()=>[...new Set([...DEFCAT,...S.ledger.map(e=>e.category).filter(Bool
 const payOpts=sel=>[["kart","Kredi kartı"],["kasa","Kasa"],["ortaklar","Ortaklar cebinden (eşit)"],...P.map(p=>["ortak:"+p,p+" cebinden"])].map(([v,l])=>`<option value="${v}" ${v===sel?"selected":""}>${l}</option>`).join("");
 const parsePay=v=>v.startsWith("ortak:")?{acc:"ortak",partner:v.slice(6)}:{acc:v};
 let ledgerErr="";
+// ---------- Enpara Şirketim PDF okuyucu (hesap özeti + kredi kartı ekstresi) ----------
+// items: [{p:sayfa,x,y,s:metin}] — pdf.js getTextContent çıktısından
+const tAmt=s=>{const m=String(s).replace(/\s/g,"").match(/^(-?)([\d.]+,\d{2})TL$/);return m?(m[1]?-1:1)*parseFloat(m[2].replace(/\./g,"").replace(",",".")):null};
+const tDate=s=>{let m=String(s).trim().match(/^(\d{2})\/(\d{2})\/(\d{2}|\d{4})$/);if(!m)return null;const y=m[3].length===2?"20"+m[3]:m[3];return y+"-"+m[2]+"-"+m[1]};
+const trU=s=>String(s||"").toLocaleUpperCase("tr-TR");
+function rowsByAnchor(items,dateMaxX){
+  const anchors=items.filter(i=>i.x<dateMaxX&&tDate(i.s)).map(i=>({p:i.p,y:i.y,date:tDate(i.s),its:[]}));
+  for(const i of items){if(i.x<dateMaxX&&tDate(i.s))continue;
+    const same=anchors.filter(a=>a.p===i.p);if(!same.length)continue;
+    const a=same.reduce((b,c)=>Math.abs(c.y-i.y)<Math.abs(b.y-i.y)?c:b);if(Math.abs(a.y-i.y)<=12)a.its.push(i)}
+  return anchors}
+function parseEnpara(items){
+  const all=items.map(i=>i.s).join(" ");
+  const near=(label)=>{const l=items.find(i=>i.s.trim()===label);if(!l)return null;const v=items.filter(i=>i.p===l.p&&Math.abs(i.y-l.y)<=3&&i.x>l.x).sort((a,b)=>a.x-b.x)[0];return v?v.s.trim():null};
+  if(/Kredi Kartı Ekstresi/.test(all)){
+    const rows=[];let paid=0;
+    for(const a of rowsByAnchor(items,100)){
+      const amtIt=a.its.filter(i=>i.x>440&&tAmt(i.s)!==null).sort((x,y)=>y.x-x.x)[0];if(!amtIt)continue;
+      const desc=a.its.filter(i=>i.x>=100&&i.x<440).sort((x,y)=>x.x-y.x).map(i=>i.s.trim());
+      const merchant=desc[0]||"",text=desc.join(" ").replace(/\s+/g," ").trim(),amt=tAmt(amtIt.s);
+      if(/^Ödeme\b/i.test(merchant)){paid+=Math.abs(amt);continue} // karta yapılan ödeme hesap özetinde zaten var
+      rows.push({date:a.date,desc:text,merchant,amount:amt})}
+    const m=all.match(/son ödeme tarihi ise (\d{2}\/\d{2}\/\d{4})/);
+    return{type:"card",rows,meta:{prev:tAmt(near("Bir önceki ekstre bakiyeniz")||"")||0,paid:Math.round(paid*100)/100,date:tDate(near("Ekstre tarihi")||""),total:tAmt(near("Ekstre borcu")||""),due:tDate(near("Son ödeme tarihi")||""),nextDue:m?tDate(m[1]):null}}}
+  if(/Dönem sonu bakiyesi|Günlük hesab/i.test(all)){
+    const rows=[];
+    for(const a of rowsByAnchor(items,100)){
+      const nums=a.its.filter(i=>i.x>350&&tAmt(i.s)!==null).sort((x,y)=>x.x-y.x);if(nums.length<2)continue;
+      const desc=a.its.filter(i=>i.x>=100&&i.x<350).sort((x,y)=>y.y-x.y||x.x-y.x).map(i=>i.s.trim()).join(" ").replace(/\s+/g," ").trim();
+      rows.push({date:a.date,desc,amount:tAmt(nums[0].s),balance:tAmt(nums[nums.length-1].s)})}
+    const per=all.match(/(\d{2}\/\d{2}\/\d{4}) - (\d{2}\/\d{2}\/\d{4})/);
+    return{type:"bank",rows,meta:{from:per?tDate(per[1]):null,to:per?tDate(per[2]):null,closing:rows.length?rows[rows.length-1].balance:null}}}
+  return{type:null,rows:[],meta:{}};
+}
+// Satırı deftere uygun öneriye çevir. rules: {ANAHTAR:kategori} — kullanıcının öğrettiği kurallar
+const ruleKey=s=>trU(s).replace(/[^A-ZÇĞİÖŞÜ0-9 ]/g," ").replace(/\b(KOCAELI|ISTANBUL|ANKARA|IZMIR|TR)\b/g," ").replace(/\s+/g," ").trim().split(" ").slice(0,3).join(" ");
+function classify(type,r,partners,rules){
+  const U=trU(r.desc),out={date:r.date,desc:r.desc,amount:Math.abs(r.amount),on:true};
+  if(type==="card"){
+    const key=ruleKey(r.merchant||r.desc);out.key=key;
+    if(r.amount<0||/\(İADE\)/.test(U)){out.kind="income";out.acc="kart";out.category="İade";return out}
+    out.kind="expense";out.acc="kart";
+    out.category=rules[key]||(/\bV\.?D\.?(\s|$)|VERGİ DAİRESİ/.test(U)?"Vergi":/3D|FİLAMENT|FILAMENT/.test(U)?"Filament":/KİTAP|KIRTASİYE/.test(U)?"Kırtasiye":/KARGO/.test(U)?"Kargo":"Diğer");
+    return out}
+  // banka hesabı
+  if(/KREDİ KARTI ÖDEMESİ/.test(U)){out.kind="cardpay";return out}
+  const who=(U.match(/^(GELEN|GİDEN) TRANSFER, ([^,]+)/)||[])[2]||"";
+  if(r.amount>0){
+    const p=partners.find(p=>trU(who).split(" ")[0]===trU(p)||trU(who).startsWith(trU(p)+" "));
+    if(p){out.kind="deposit";out.partner=p;return out}
+    out.kind="income";out.acc="kasa";out.key=ruleKey(who||r.desc);
+    out.category=rules[out.key]||(/TRENDYOL/.test(U)?"Trendyol satış":/XOMETRY/.test(U)?"Xometry":"Diğer satış");return out}
+  const p=partners.find(p=>trU(who).split(" ")[0]===trU(p));
+  if(p&&/GİDEN TRANSFER/.test(U)){out.kind="withdraw";out.partner=p;return out}
+  out.kind="expense";out.acc="kasa";out.key=ruleKey(who||r.desc);
+  out.category=rules[out.key]||(/MUHASEBE/.test(U)?"Muhasebe":/VERGİ|SGK|V\.D\./.test(U)?"Vergi":/MASRAF|ÜCRET|BSMV|KOMİSYON/.test(U)?"Banka masrafı":"Diğer");
+  return out}
+// ---------- Banka / kart PDF içe aktarma ----------
+let imp=null;
+let clS={t:null,skip:{}};
+async function markPaid(x,lid,dt,amt){let nextId=null;
+  if(x.repeat)nextId=(await addDoc(collection(db,"planned"),{name:x.name,category:x.category||"",amount:x.variable?0:amt,due:addM(x.due||dt),repeat:true,method:plMethod(x),variable:!!x.variable,paid:false,paidDate:null,lid:null,nextId:null})).id;
+  await updateDoc(doc(db,"planned",x.id),{paid:true,paidDate:dt,lid,nextId})}
+const PDFJS="https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/";
+let pdfLib=null;
+async function pdfItems(file){
+  if(!pdfLib){pdfLib=await import(PDFJS+"pdf.min.mjs");pdfLib.GlobalWorkerOptions.workerSrc=PDFJS+"pdf.worker.min.mjs"}
+  const d=await pdfLib.getDocument({data:new Uint8Array(await file.arrayBuffer())}).promise,items=[];
+  for(let p=1;p<=d.numPages;p++){const tc=await (await d.getPage(p)).getTextContent();for(const it of tc.items)if(it.str.trim())items.push({p,x:it.transform[4],y:it.transform[5],s:it.str})}
+  return items}
+const openDate=()=>cd().migrated||S.ledger.filter(e=>e.mig).map(e=>e.date).sort()[0]||"";
+const kasaAt=d=>S.ledger.filter(e=>(e.date||"")<=d).reduce((a,e)=>a+kasaFx(e),0);
+const srcKey=(type,r,n)=>[type,r.date,r.amount,trU(r.desc).replace(/[^A-ZÇĞİÖŞÜ0-9]/g,"").slice(0,40),n].join("|");
+function buildImport(name,parsed){
+  const rules=cd().rules||{},od=openDate(),seen={},claimed=new Set(),rows=parsed.rows.map(r=>{
+    const c=classify(parsed.type,r,P,rules),base=srcKey(parsed.type,r,0);seen[base]=(seen[base]||0)+1;
+    c.src=srcKey(parsed.type,r,seen[base]-1);c.auto=c.category||"";
+    const pre=od&&r.date<od;
+    if(S.ledger.some(e=>e.src===c.src)){c.st="dup";c.on=false}
+    else if(pre&&!["income","expense"].includes(c.kind)){c.st="pre";c.on=false}
+    else if(c.kind==="cardpay"&&S.ledger.some(e=>e.kind==="cardpay"&&!e.src&&Math.abs(e.amount-c.amount)<0.01&&Math.abs(new Date(e.date)-new Date(r.date))<=10*864e5)){c.st="closed";c.on=false}
+    else if(S.ledger.some(e=>!e.src&&!e.pending&&e.date===r.date&&Math.abs(e.amount-c.amount)<0.01&&e.kind===c.kind)){c.st="similar";c.on=false}
+    else c.st=pre?"hist":"new";
+    if(c.st==="new"&&c.kind==="expense"){const acc=parsed.type==="card"?"card":"kasa";
+      const x=S.planned.find(x=>!x.paid&&!claimed.has(x.id)&&plMethod(x)===acc&&num2(x.amount)>0&&Math.abs(num2(x.amount)-c.amount)<0.01&&Math.abs(new Date(x.due)-new Date(r.date))<=20*864e5);
+      if(x){claimed.add(x.id);c.pl=x.id;c.plName=x.name;if(x.category)c.category=x.category}}
+    return c});
+  imp={name,type:parsed.type,meta:parsed.meta,rows}}
+const impEntry=(r,type)=>{const e={kind:r.kind,amount:round(r.amount),date:r.date,note:r.desc,src:r.src,imp:true};
+  if(r.kind==="income"||r.kind==="expense"){e.acc=r.acc||(type==="card"?"kart":"kasa");e.category=r.category||""}
+  if(r.kind==="deposit"||r.kind==="withdraw")e.partner=r.partner||P[0];
+  if(r.st==="hist")e.hist=true;return e};
+function vImport(){
+  if(hasOld()&&!cd().migrated&&!S.ledger.some(e=>e.mig))return "";
+  const up=`<div class="card"><h2>Banka dosyası yükle</h2><div class="row"><label>Enpara Şirketim hesap özeti veya kredi kartı ekstresi (PDF)<input id="bf" type="file" accept="application/pdf,.pdf"></label></div>
+  <p class="mu">Dosya bilgisayarınızda okunur, hiçbir yere gönderilmez. Satırları kaydetmeden önce kontrol edebilirsiniz; daha önce aktarılan satırlar atlanır.</p></div>`;
+  if(!imp)return up;
+  const STL={new:'<span class="gr">yeni</span>',hist:'<span class="mu">açılıştan önce · sadece raporda</span>',pre:'<span class="mu">açılış bakiyesinde zaten var</span>',dup:'<span class="mu">daha önce aktarıldı</span>',similar:'<span class="rd">benzer kayıt var, kontrol et</span>',closed:'<span class="mu">ay sonu kapanışında zaten kaydedildi</span>'};
+  const kinds=imp.type==="card"?[["expense","Gider (kart)"],["income","İade (kart)"]]:[["deposit","Ortak yatırımı"],["withdraw","Ortak çekişi"],["income","Gelir"],["expense","Gider"],["cardpay","Kart borcu ödemesi"]];
+  const sel=imp.rows.filter(r=>r.on&&r.st!=="dup");
+  let check="";
+  if(imp.type==="bank"&&imp.meta.closing!=null){const to=imp.meta.to||imp.rows.at(-1)?.date||"",od=openDate();
+    if(od&&to<od)check=`<p class="mu">Bu dönem açılış tarihinden (${esc(od)}) önce; kasa bakiyesi kontrolü yapılmadı.</p>`;
+    else{const proj=kasaAt(to)+sel.filter(r=>r.st!=="hist").reduce((a,r)=>a+kasaFx(impEntry(r,imp.type)),0),diff=round(imp.meta.closing-proj);
+      check=`<p>${esc(to)} banka bakiyesi <b>${fmt(imp.meta.closing)}</b> · seçili satırlar kaydedilince sistemdeki kasa <b>${fmt(proj)}</b> · ${Math.abs(diff)<0.01?'<b class="gr">tutuyor ✓</b>':`<b class="rd">fark ${fmt(diff)}</b>`}</p>`}}
+  if(imp.type==="card"){const sum=round(imp.rows.reduce((a,r)=>a+(r.kind==="income"?-r.amount:r.amount),0)),exp=round(num2(imp.meta.total)-num2(imp.meta.prev)+num2(imp.meta.paid)),ok=Math.abs(sum-exp)<0.01;
+    check=`<p>Ekstre ${esc(imp.meta.date||"")} · borç <b>${fmt(imp.meta.total)}</b> · son ödeme ${esc(imp.meta.due||"")}. Satırların toplamı <b>${fmt(sum)}</b> ${ok?'<b class="gr">ekstreyle tutuyor ✓</b>':`<b class="rd">ekstreye göre beklenen ${fmt(exp)}</b>`}${imp.meta.nextDue?` · sonraki son ödeme ${esc(imp.meta.nextDue)}`:""}</p>`}
+  return up+`<div class="card" style="border-color:var(--ac)"><h2>Önizleme: ${esc(imp.name)}</h2>${check}
+  <table><tr><th><th>Tarih<th>Açıklama<th>Tür<th>Kategori / ortak<th class="n">Tutar<th>Durum</tr>
+  ${imp.rows.map((r,i)=>`<tr${r.st==="dup"?' class="mu"':""}><td><input type="checkbox" data-ir="${i}" data-if="on" ${r.on?"checked":""} ${r.st==="dup"?"disabled":""}><td>${esc(r.date)}<td style="max-width:280px">${esc(r.desc)}
+  <td><select data-ir="${i}" data-if="kind">${kinds.map(([v,l])=>`<option value="${v}" ${r.kind===v?"selected":""}>${l}</option>`).join("")}</select>
+  <td>${r.kind==="deposit"||r.kind==="withdraw"?`<select data-ir="${i}" data-if="partner">${P.map(p=>`<option ${r.partner===p?"selected":""}>${p}</option>`).join("")}</select>`:r.kind==="cardpay"?'<span class="mu">—</span>':`<input data-ir="${i}" data-if="category" list="catlist3" value="${esc(r.category||"")}" style="width:150px">`}
+  <td class="n ${r.kind==="expense"||r.kind==="withdraw"||r.kind==="cardpay"?"rd":"gr"}">${fmt(r.amount)}<td>${STL[r.st]||""}${r.pl&&r.kind==="expense"?`<br><span class="gr">Gelecek ödemelerdeki "${esc(r.plName)}" ödendi olarak işaretlenir</span>`:""}${r.kind==="deposit"&&r.st==="new"&&pendingSum(r.partner)>0?`<br><span class="gr">bekleyen payı (${fmt(pendingSum(r.partner))}) kapatır</span>`:""}</tr>`).join("")}</table>
+  <datalist id="catlist3">${cats().map(c=>`<option value="${esc(c)}">`).join("")}</datalist>
+  <p class="mu">"Açılıştan önce" satırlar bakiyeyi değiştirmez, sadece Gelir / Gider raporuna girer. Değiştirdiğiniz kategoriler kural olarak hatırlanır.</p>
+  <p><button class="b" data-a="impSave">Seçili ${sel.length} satırı kaydet</button> <button class="g" data-a="impCancel">Vazgeç</button></p></div>`;
+}
 const addM=ds=>{const [y,m,d]=ds.split("-").map(Number),n=new Date(y,m,1),last=new Date(y,m+1,0).getDate();return n.getFullYear()+"-"+String(n.getMonth()+1).padStart(2,"0")+"-"+String(Math.min(d,last)).padStart(2,"0")};
 
 function render(){
@@ -159,13 +276,15 @@ function vMigrate(){
   <table style="margin-top:10px;max-width:640px"><tr><th>Ortak<th class="n">Bugüne kadar kasaya koyduğu<th class="n">Hâlâ beklenen payı</tr>
   ${P.map(p=>`<tr><td>${esc(p)}<td class="n"><input id="mg_i_${p}" value="${round(oldIn(p))}" inputmode="decimal" style="width:130px;text-align:right"><td class="n"><input id="mg_o_${p}" value="${round(oldOwed(p))}" inputmode="decimal" style="width:130px;text-align:right"></tr>`).join("")}</table>
   <p class="mu">Rapor geçmişi olarak taşınacak: ${inc.length} gelir (${fmt(inc.reduce((a,t)=>a+num2(t.amount),0))}), ${ex.length} gider (${fmt(ex.reduce((a,e)=>a+num2(e.total),0))}). Bunlar bakiyeleri etkilemez, sadece Gelir / Gider sekmesinde görünür. Ödenmemiş planlı ödemeler olduğu gibi kalır.</p>
+  <label style="display:flex;gap:8px;align-items:center;margin:8px 0"><input id="mg_h" type="checkbox" checked style="width:18px;height:18px">Eski gelir/giderleri rapor geçmişi olarak kopyala <span class="mu">(o ayların banka PDF'lerini yükleyecekseniz işareti kaldırın, aksi halde raporda iki kere görünür)</span></label>
   <button class="b" data-a="migrate">Yeni sisteme taşı</button></div>`;
 }
 
 function vKasa(){
   const q=position(),rows=S.ledger.filter(e=>!e.hist&&(kasaFx(e)||cardFx(e)||e.pending||e.kind==="contrib_open")).sort((a,b)=>(b.date||"").localeCompare(a.date||"")||(b.ts||0)-(a.ts||0));
-  const T=round(Math.max(0,q.kart)),fk=Math.min(Math.max(0,q.nakit),T),gap=T-fk;
-  return `${errBanner()}${vMigrate()}<div class="card"><h2>Net durum</h2><div class="row" style="align-items:stretch">
+  const T=clS.t!==null?clS.t:round(Math.max(0,q.kart)),plK=S.planned.filter(x=>!x.paid&&plMethod(x)==="kasa"&&num2(x.amount)>0&&(x.due||"")<=addDays(today(),31)).sort((a,b)=>(a.due||"").localeCompare(b.due||"")),
+    plSum=plK.filter(x=>!clS.skip[x.id]).reduce((a,x)=>a+num2(x.amount),0),need=round(T+plSum),fk=Math.min(Math.max(0,q.nakit),need),gap=round(need-fk);
+  return `${errBanner()}${vMigrate()}${vImport()}<div class="card"><h2>Net durum</h2><div class="row" style="align-items:stretch">
   ${tileH("Kasa",fmt(q.nakit),q.nakit<0?"rd":"",q.bek>0?`ortak yatırımları gelince ${fmt(q.nakit+q.bek)}`:"")}
   ${tileH("Kredi kartı borcu",fmt(q.kart),q.kart>0?"rd":"")}
   ${tileH("31 gün içindeki ödemeler",fmt(q.known),q.known>0?"rd":"",`${q.up.length} kalem${q.unknown.length?` · ${q.unknown.length} tanesinin tutarı bekleniyor`:""}`)}
@@ -175,9 +294,12 @@ function vKasa(){
   ${q.up.length?`<table style="max-width:560px">${q.up.map(x=>`<tr><td>${esc(x.due)}<td>${esc(x.name)} <span class="mu">· ${plMethod(x)==="card"?"kart":"kasa"}</span><td class="n">${num2(x.amount)>0?fmt(x.amount):'<span class="rd">tutar bekleniyor</span>'}</tr>`).join("")}</table>`:""}</div>
 
   <div class="card"><h2>Ay sonu kapanışı</h2>
-  <p>Kart borcu <b>${fmt(T)}</b>. Kasadan <b>${fmt(fk)}</b> kullanılır, eksik <b>${fmt(gap)}</b>, kişi başı <b>${fmt(gap/P.length)}</b>.</p>
-  <div class="row"><label>Ödenen ekstre tutarı (TL)<input id="cl_t" value="${T||""}" inputmode="decimal"></label><label>Ödeme tarihi<input id="cl_d" type="date" value="${today()}"></label><button class="b" data-a="closeM">Ekstreyi öde</button></div>
-  <p class="mu">Kart borcu kapanır, kasadaki para kullanılır ve eksik kısım her ortağa "beklenen yatırım" olarak yazılır. Ortak parayı yatırınca aşağıdan işaretleyin.</p></div>
+  <table style="max-width:560px"><tr><td>Kart ekstresi<td class="n">${fmt(T)}</tr>
+  ${plK.map(x=>`<tr><td><label style="display:flex;gap:6px;align-items:center;font-size:14px;color:var(--tx)"><input type="checkbox" id="clp_${x.id}" ${clS.skip[x.id]?"":"checked"} style="width:16px;height:16px">${esc(x.name)} <span class="mu">· kasadan · ${esc(x.due)}</span></label><td class="n">${clS.skip[x.id]?'<span class="mu">dahil değil</span>':fmt(x.amount)}</tr>`).join("")}
+  <tr><td>Toplam ödenecek<td class="n"><b>${fmt(need)}</b></tr><tr><td>Kasadan karşılanan<td class="n gr">−${fmt(fk)}</tr><tr><td><b>Ortaklardan gereken</b><td class="n"><b>${fmt(gap)}</b></tr></table>
+  <p style="font-size:20px;margin:10px 0">Kişi başı yatırılacak: <b class="${gap>0?"rd":"gr"}">${fmt(gap/P.length)}</b></p>
+  <div class="row"><label>Ödenen ekstre tutarı (TL)<input id="cl_t" value="${T||""}" inputmode="decimal"></label><label>Ödeme tarihi<input id="cl_d" type="date" value="${today()}"></label><button class="b" data-a="closeM">Kapanışı yap</button></div>
+  <p class="mu">Kart borcu kapanır, kasadaki para kullanılır ve eksik kısım her ortağa "beklenen yatırım" olarak yazılır. İşaretli kasadan ödemeler (muhasebeci gibi) hesaba katılır; onları ödeyince Gelecek ödemeler'den ya da banka özetini yükleyerek ödendi yapın. Ortakların transferleri banka özeti yüklenince kendiliğinden işaretlenir.</p></div>
 
   <div class="card"><h2>Ortaklar</h2>
   <table><tr><th>Ortak<th class="n">Toplam katkı<th class="n">Ortalamaya göre<th>Beklenen yatırım<th></tr>
@@ -345,6 +467,25 @@ function vBak(){
 
 const A={
   tab:d=>{tab=d.k;render()},
+  impCancel:()=>{imp=null;render()},
+  impSave:async()=>{if(!imp)return;const rows=imp.rows.filter(r=>r.on&&r.st!=="dup");if(!rows.length)return alert("Seçili satır yok.");
+    if(!confirm(rows.length+" satır kaydedilsin mi?"))return;
+    const learn={};for(const r of rows)if(r.key&&(r.kind==="income"||r.kind==="expense")&&r.category&&r.category!==r.auto)learn[r.key]=r.category;
+    const cur=imp;imp=null;
+    const pend={};P.forEach(p=>pend[p]=pendings(p).map(x=>({...x})));
+    for(const r of rows){if(S.ledger.some(e=>e.src===r.src))continue;const e=impEntry(r,cur.type);
+      if(r.pl&&e.kind==="expense"&&!e.hist){const x=S.planned.find(y=>y.id===r.pl&&!y.paid);if(x){const ref=await A.addLe({...e,plannedId:x.id});await markPaid(x,ref.id,e.date,e.amount);continue}}
+      if(e.kind!=="deposit"||e.hist){await A.addLe(e);continue}
+      let left=e.amount,tag=e.src;
+      for(const x of pend[e.partner]||[]){if(left<=0.005||x.amount<=0.005)continue;
+        if(left>=x.amount-0.005){await updateDoc(doc(db,"ledger",x.id),{pending:false,date:e.date,src:tag||x.src||null});tag=null;left=round(left-x.amount);x.amount=0}
+        else{await updateDoc(doc(db,"ledger",x.id),{amount:round(x.amount-left)});await A.addLe({...e,amount:round(left),grp:x.grp||null,src:tag});tag=null;x.amount=round(x.amount-left);left=0}}
+      if(left>0.005)await A.addLe({...e,amount:round(left),src:tag||e.src+"+"})}
+    if(Object.keys(learn).length)await setDoc(doc(db,"company","info"),{rules:{...(cd().rules||{}),...learn}},{merge:true});
+    let msg=rows.length+" satır kaydedildi.";
+    if(cur.type==="bank"&&cur.meta.closing!=null){const to=cur.meta.to||rows.at(-1).date,od=openDate();if(!od||to>=od){const d=round(cur.meta.closing-kasaAt(to));
+      msg+=Math.abs(d)<0.01?"\nKasa bakiyesi bankayla tutuyor.":"\nDikkat: "+to+" itibarıyla kasa bankadan "+fmt(d)+" farklı. Kasa & Kart → Bakiyeleri düzelt ile kapatabilirsiniz."}}
+    alert(msg)},
   addLe:async(data)=>addDoc(collection(db,"ledger"),{ts:Date.now(),date:today(),note:"",...data}),
   addL:async()=>{const kind=val("lk"),a=num("la"),pay=parsePay(val("lp")||"kart");if(a<=0)return alert("Tutar gir.");
     if(kind==="income"&&pay.acc!=="kasa"&&pay.acc!=="kart")return alert("Gelir için Kasa (ya da karta iade için Kredi kartı) seç.");
@@ -365,11 +506,13 @@ const A={
       else{await updateDoc(doc(db,"ledger",e.id),{amount:round(e.amount-left)});await A.addLe({kind:"deposit",partner:p,amount:round(left),date:dt,note:e.note,grp:e.grp||null});left=0}}
     if(left>0.005)await A.addLe({kind:"deposit",partner:p,amount:round(left),date:dt,note:note||"Kasaya para koydu"})},
   confDep:async d=>{const e=S.ledger.find(x=>x.id===d.id);if(confirm(`${e.partner} ${fmt(e.amount)} yatırdı olarak işaretlensin mi?`))await updateDoc(doc(db,"ledger",e.id),{pending:false,date:today()})},
-  closeM:async()=>{const T=num("cl_t"),dt=val("cl_d")||today();if(T<=0)return alert("Ekstre tutarını gir.");
-    const fk=round(Math.min(Math.max(0,kasaBal()),T)),gap=round(T-fk),each=round(gap/P.length);
-    if(!confirm(`Ekstre ${fmt(T)} ödensin mi?\nKasadan: ${fmt(fk)}\nKişi başı beklenen: ${fmt(each)}`))return;
+  closeM:async()=>{const T=num("cl_t"),dt=val("cl_d")||today();
+    const plK=S.planned.filter(x=>!x.paid&&plMethod(x)==="kasa"&&num2(x.amount)>0&&(x.due||"")<=addDays(today(),31)&&document.getElementById("clp_"+x.id)?.checked),plSum=plK.reduce((a,x)=>a+num2(x.amount),0);
+    if(T<=0&&plSum<=0)return alert("Ekstre tutarını gir.");
+    const need=round(T+plSum),fk=round(Math.min(Math.max(0,kasaBal()),need)),gap=round(need-fk),each=round(gap/P.length);
+    if(!confirm(`Kapanış yapılsın mı?\nKart ekstresi: ${fmt(T)}${plK.map(x=>"\n"+x.name+": "+fmt(x.amount)).join("")}\nKasadan: ${fmt(fk)}\nKişi başı yatırılacak: ${fmt(each)}`))return;clS={t:null,skip:{}};
     const grp="c"+Date.now(),mon=new Date(dt+"T12:00").toLocaleDateString("tr-TR",{month:"long",year:"numeric"});
-    await A.addLe({kind:"cardpay",amount:T,date:dt,grp,note:"Ay sonu kapanışı · "+mon});
+    if(T>0)await A.addLe({kind:"cardpay",amount:T,date:dt,grp,note:"Ay sonu kapanışı · "+mon});
     let rest=gap;for(const [i,p] of P.entries()){const a=i===P.length-1?round(rest):each;rest=round(rest-a);
       if(a>0)await A.addLe({kind:"deposit",partner:p,amount:a,date:dt,grp,pending:true,note:"Ay sonu payı · "+mon})}},
   adjust:async()=>{const k=val("aj_k"),c=val("aj_c"),kv=num("aj_k"),cv2=num("aj_c");if(k===""&&c==="")return alert("En az bir gerçek tutar yaz.");
@@ -378,21 +521,19 @@ const A={
     if(c!==""&&dc)await A.addLe({kind:"adjust",acc:"kart",amount:dc,note:"Kart borcu düzeltmesi (gerçek: "+fmt(cv2)+")"})},
   migrate:async()=>{if(!confirm("Eski kayıtlar bu değerlerle yeni sisteme taşınsın mı? Eski kayıtlar silinmez."))return;
     const dt=today(),base={mig:true,date:dt};
-    const k=num("mg_k"),c=num("mg_c"),pv=Object.fromEntries(P.map(p=>[p,{i:num("mg_i_"+p),o:num("mg_o_"+p)}]));if(k)await A.addLe({...base,kind:"adjust",acc:"kasa",amount:k,note:"Açılış bakiyesi (eski sistemden)"});
+    const k=num("mg_k"),c=num("mg_c"),copyH=document.getElementById("mg_h")?.checked,pv=Object.fromEntries(P.map(p=>[p,{i:num("mg_i_"+p),o:num("mg_o_"+p)}]));if(k)await A.addLe({...base,kind:"adjust",acc:"kasa",amount:k,note:"Açılış bakiyesi (eski sistemden)"});
     if(c)await A.addLe({...base,kind:"adjust",acc:"kart",amount:c,note:"Açılış kart borcu (eski sistemden)"});
     for(const p of P){const {i,o}=pv[p];
       if(i)await A.addLe({...base,kind:"contrib_open",partner:p,amount:i,note:"Eski sistemde kasaya koyduğu"});
       if(o>0)await A.addLe({...base,kind:"deposit",partner:p,amount:o,pending:true,note:"Eski sistemden kalan pay"})}
-    for(const t of S.txns.filter(t=>t.type==="income"))await A.addLe({mig:true,hist:true,kind:"income",acc:"kasa",amount:num2(t.amount),date:t.date||dt,category:t.category||"",note:t.note||""});
-    for(const e of S.expenses)await A.addLe({mig:true,hist:true,kind:"expense",acc:e.pay==="card"?"kart":"kasa",amount:num2(e.total),date:e.date||dt,category:"",note:[e.institution,e.description].filter(Boolean).join(" · "),receipt:e.receipt||""});
+    if(copyH)for(const t of S.txns.filter(t=>t.type==="income"))await A.addLe({mig:true,hist:true,kind:"income",acc:"kasa",amount:num2(t.amount),date:t.date||dt,category:t.category||"",note:t.note||""});
+    if(copyH)for(const e of S.expenses)await A.addLe({mig:true,hist:true,kind:"expense",acc:e.pay==="card"?"kart":"kasa",amount:num2(e.total),date:e.date||dt,category:"",note:[e.institution,e.description].filter(Boolean).join(" · "),receipt:e.receipt||""});
     await setDoc(doc(db,"company","info"),{migrated:dt},{merge:true});alert("Taşındı. Kasa ve kart bakiyelerini bankayla karşılaştırın.")},
   addPl:async()=>{const n=val("pl_n"),a=num("pl_a"),variable=document.getElementById("pl_v").checked;
     if(!n)return alert("Ödeme adı gerekli.");if(a<=0&&!variable)return alert("Tutar gir ya da \"Tutar her ay değişir\" kutusunu işaretle.");
     await addDoc(collection(db,"planned"),{name:n,category:val("pl_c")||"",amount:a,due:val("pl_d")||today(),repeat:document.getElementById("pl_r").checked,method:val("pl_m")||"card",variable,paid:false,paidDate:null,lid:null,nextId:null})},
   payPl:async d=>{const x=S.planned.find(y=>y.id===d.id),amt=num2(x.amount),acc=plMethod(x)==="card"?"kart":"kasa";if(!(amt>0))return alert("Önce tutarı gir.");
-    const dt=today(),r=await A.addLe({kind:"expense",acc,amount:amt,date:dt,category:x.category||x.name,note:x.name,plannedId:x.id});
-    let nextId=null;if(x.repeat)nextId=(await addDoc(collection(db,"planned"),{name:x.name,category:x.category||"",amount:x.variable?0:amt,due:addM(x.due||dt),repeat:true,method:plMethod(x),variable:!!x.variable,paid:false,paidDate:null,lid:null,nextId:null})).id;
-    await updateDoc(doc(db,"planned",x.id),{paid:true,paidDate:dt,lid:r.id,nextId})},
+    const dt=today(),r=await A.addLe({kind:"expense",acc,amount:amt,date:dt,category:x.category||x.name,note:x.name,plannedId:x.id});await markPaid(x,r.id,dt,amt)},
   unpayPl:async d=>{const x=S.planned.find(y=>y.id===d.id),nx=x.nextId&&S.planned.find(y=>y.id===x.nextId);
     if(nx?.paid)return alert("Sonraki ayın ödemesi de ödenmiş, önce onu geri al.");if(!confirm("Ödendi işareti geri alınsın mı? Gider kaydı silinir."))return;
     if(x.lid)await deleteDoc(doc(db,"ledger",x.lid));if(nx)await deleteDoc(doc(db,"planned",nx.id));
@@ -441,6 +582,13 @@ document.addEventListener("toggle",e=>{const m=e.target.dataset?.m;if(m!==undefi
 document.addEventListener("change",async e=>{
   const d=e.target.dataset;
   if(e.target.id?.startsWith("cu_")){const q=document.getElementById("cp_"+e.target.id.slice(3));if(q)q.value=defPU(e.target.value)}
+  if(e.target.id==="bf"){const f=e.target.files[0];if(!f)return;
+    try{const p=parseEnpara(await pdfItems(f));if(!p.type)alert(f.name+": Enpara Şirketim hesap özeti veya kart ekstresi olarak tanınmadı.");else buildImport(f.name,p)}
+    catch(x){alert("PDF okunamadı: "+(x.message||x))}render();return}
+  if(d.ir!==undefined&&imp){const r=imp.rows[+d.ir];if(!r)return;r[d.if]=d.if==="on"?e.target.checked:e.target.value;
+    if(d.if==="kind"&&(r.kind==="deposit"||r.kind==="withdraw")&&!r.partner)r.partner=P[0];render();return}
+  if(e.target.id==="cl_t"){clS.t=num2(e.target.value);render();return}
+  if(e.target.id?.startsWith("clp_")){clS.skip[e.target.id.slice(4)]=!e.target.checked;render();return}
   if(d.pla){try{await updateDoc(doc(db,"planned",d.pla),{amount:num2(e.target.value)})}catch(x){alert("Hata: "+(x.code||x))}return}
   if(d.mt){try{await updateDoc(doc(db,"materials",d.mt),{[d.f]:d.f==="price"?num2(e.target.value):e.target.value.trim()})}catch(x){alert("Hata: "+(x.code||x))}return}
   if(d.p){const p=S.products.find(x=>x.id===d.p);if(!p)return;

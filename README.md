@@ -401,3 +401,15 @@ Bütün para hareketleri tek bir `ledger` koleksiyonunda tutulur; ekranlar bu ka
 - **Taşıma:** eski kayıtlar (movements, expenses, txns, statements) silinmez. Kasa & Kart sekmesindeki önizlemeden açılış bakiyeleri, ortak katkıları ve bekleyen paylar kontrol edilip onaylanınca yeni yapıya alınır; eski gelir/giderler rapor geçmişi olarak (bakiyeyi etkilemeden) kopyalanır.
 - **Firestore kuralı:** `ledger` koleksiyonu için okuma/yazma izni gerekir (diğer koleksiyonlarla aynı koşul).
 
+
+---
+
+## 🏦 Banka dosyasından içe aktarma (Enpara Şirketim)
+
+Kasa & Kart sekmesinde **Banka dosyası yükle** ile Enpara Şirketim'in PDF hesap özeti veya kredi kartı ekstresi seçilir. PDF tarayıcıda [pdf.js](https://mozilla.github.io/pdf.js/) ile okunur, hiçbir sunucuya gönderilmez.
+
+- **Hesap özeti:** ortakların gelen transferleri → ortak yatırımı, Trendyol / Xometry ödemeleri → gelir, giden transferler → gider (muhasebe vb.), "kredi kartı ödemesi" → kart borcu ödemesi. Kaydetmeden önce dönem sonu banka bakiyesi sistemdeki kasa ile karşılaştırılır.
+- **Kart ekstresi:** harcamalar → kartla gider (V.D. → Vergi, 3D → Filament, kitap/kırtasiye → Kırtasiye…), "(iade)" → karta iade. Karta yapılan ödeme satırı atlanır (hesap özetinde zaten var). Satırların toplamı ekstre borcuyla karşılaştırılır.
+- Önizlemede tür, kategori ve ortak değiştirilebilir; değiştirilen kategoriler `company/info.rules` altında kural olarak saklanır.
+- Her satır `src` anahtarıyla kaydedilir; aynı dosya tekrar yüklenirse satırlar atlanır. Elle girilmiş benzer kayıt varsa satır işaretsiz gelir.
+- Açılış (taşıma) tarihinden önceki satırlar bakiyeyi değiştirmez: gelir/gider rapor geçmişi olarak girer, ortak yatırımı ve kart ödemesi atlanır.
