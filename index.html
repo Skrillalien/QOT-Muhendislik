@@ -222,9 +222,13 @@ function buildImport(name,parsed){
     else if(c.kind==="cardpay"&&S.ledger.some(e=>e.kind==="cardpay"&&!e.src&&Math.abs(e.amount-c.amount)<0.01&&Math.abs(new Date(e.date)-new Date(r.date))<=10*864e5)){c.st="closed";c.on=false}
     else if(S.ledger.some(e=>!e.src&&!e.pending&&e.date===r.date&&Math.abs(e.amount-c.amount)<0.01&&e.kind===c.kind)){c.st="similar";c.on=false}
     else c.st=pre?"hist":"new";
-    if(c.st==="new"&&c.kind==="expense"){const acc=parsed.type==="card"?"card":"kasa";
-      const x=S.planned.find(x=>!x.paid&&!claimed.has(x.id)&&plMethod(x)===acc&&num2(x.amount)>0&&Math.abs(num2(x.amount)-c.amount)<0.01&&Math.abs(new Date(x.due)-new Date(r.date))<=20*864e5);
-      if(x){claimed.add(x.id);c.pl=x.id;c.plName=x.name;if(x.category)c.category=x.category}}
+    if(c.st==="new"&&c.kind==="expense"){const acc=parsed.type==="card"?"card":"kasa",lacc=acc==="card"?"kart":"kasa",win=(a,b)=>Math.abs(new Date(a)-new Date(b))<=20*864e5;
+      // "Ödendi" butonuyla zaten işaretlenmiş planlı ödeme → tekrar sayma
+      const done=S.ledger.find(e=>e.kind==="expense"&&e.plannedId&&!e.src&&e.acc===lacc&&!claimed.has(e.id)&&Math.abs(e.amount-c.amount)<0.01&&(win(e.date,r.date)||win(S.planned.find(x=>x.id===e.plannedId)?.due||"",r.date)));
+      if(done){claimed.add(done.id);c.st="plpaid";c.fix=done.id;c.plName=done.note||""}
+      else{const cand=S.planned.filter(x=>!x.paid&&!claimed.has(x.id)&&plMethod(x)===acc&&win(x.due,r.date));
+        const x=cand.find(x=>num2(x.amount)>0&&Math.abs(num2(x.amount)-c.amount)<0.01)||cand.find(x=>x.category&&x.category===c.category);
+        if(x){claimed.add(x.id);c.pl=x.id;c.plName=x.name;if(x.category)c.category=x.category}}}
     return c});
   imp={name,type:parsed.type,meta:parsed.meta,rows}}
 const impEntry=(r,type)=>{const e={kind:r.kind,amount:round(r.amount),date:r.date,note:r.desc,src:r.src,imp:true};
@@ -236,13 +240,13 @@ function vImport(){
   const up=`<div class="card"><h2>Banka dosyası yükle</h2><div class="row"><label>Enpara Şirketim hesap özeti veya kredi kartı ekstresi (PDF)<input id="bf" type="file" accept="application/pdf,.pdf"></label></div>
   <p class="mu">Dosya bilgisayarınızda okunur, hiçbir yere gönderilmez. Satırları kaydetmeden önce kontrol edebilirsiniz; daha önce aktarılan satırlar atlanır.</p></div>`;
   if(!imp)return up;
-  const STL={new:'<span class="gr">yeni</span>',hist:'<span class="mu">açılıştan önce · sadece raporda</span>',pre:'<span class="mu">açılış bakiyesinde zaten var</span>',dup:'<span class="mu">daha önce aktarıldı</span>',similar:'<span class="rd">benzer kayıt var, kontrol et</span>',closed:'<span class="mu">ay sonu kapanışında zaten kaydedildi</span>'};
+  const STL={new:'<span class="gr">yeni</span>',hist:'<span class="mu">açılıştan önce · sadece raporda</span>',pre:'<span class="mu">açılış bakiyesinde zaten var</span>',dup:'<span class="mu">daha önce aktarıldı</span>',similar:'<span class="rd">benzer kayıt var, kontrol et</span>',closed:'<span class="mu">ay sonu kapanışında zaten kaydedildi</span>',plpaid:'<span class="mu">Gelecek ödemelerde zaten "ödendi" yapılmış · tekrar eklenmez, tarihi bankaya göre düzeltilir</span>'};
   const kinds=imp.type==="card"?[["expense","Gider (kart)"],["income","İade (kart)"]]:[["deposit","Ortak yatırımı"],["withdraw","Ortak çekişi"],["income","Gelir"],["expense","Gider"],["cardpay","Kart borcu ödemesi"]];
   const sel=imp.rows.filter(r=>r.on&&r.st!=="dup");
   let check="";
   if(imp.type==="bank"&&imp.meta.closing!=null){const to=imp.meta.to||imp.rows.at(-1)?.date||"",od=openDate();
     if(od&&to<od)check=`<p class="mu">Bu dönem açılış tarihinden (${esc(od)}) önce; kasa bakiyesi kontrolü yapılmadı.</p>`;
-    else{const proj=kasaAt(to)+sel.filter(r=>r.st!=="hist").reduce((a,r)=>a+kasaFx(impEntry(r,imp.type)),0),diff=round(imp.meta.closing-proj);
+    else{const proj=kasaAt(to)+sel.filter(r=>r.st!=="hist"&&!r.fix).reduce((a,r)=>a+kasaFx(impEntry(r,imp.type)),0),diff=round(imp.meta.closing-proj);
       check=`<p>${esc(to)} banka bakiyesi <b>${fmt(imp.meta.closing)}</b> · seçili satırlar kaydedilince sistemdeki kasa <b>${fmt(proj)}</b> · ${Math.abs(diff)<0.01?'<b class="gr">tutuyor ✓</b>':`<b class="rd">fark ${fmt(diff)}</b>`}</p>`}}
   if(imp.type==="card"){const sum=round(imp.rows.reduce((a,r)=>a+(r.kind==="income"?-r.amount:r.amount),0)),exp=round(num2(imp.meta.total)-num2(imp.meta.prev)+num2(imp.meta.paid)),ok=Math.abs(sum-exp)<0.01;
     check=`<p>Ekstre ${esc(imp.meta.date||"")} · borç <b>${fmt(imp.meta.total)}</b> · son ödeme ${esc(imp.meta.due||"")}. Satırların toplamı <b>${fmt(sum)}</b> ${ok?'<b class="gr">ekstreyle tutuyor ✓</b>':`<b class="rd">ekstreye göre beklenen ${fmt(exp)}</b>`}${imp.meta.nextDue?` · sonraki son ödeme ${esc(imp.meta.nextDue)}`:""}</p>`}
@@ -473,7 +477,9 @@ const A={
     const learn={};for(const r of rows)if(r.key&&(r.kind==="income"||r.kind==="expense")&&r.category&&r.category!==r.auto)learn[r.key]=r.category;
     const cur=imp;imp=null;
     const pend={};P.forEach(p=>pend[p]=pendings(p).map(x=>({...x})));
-    for(const r of rows){if(S.ledger.some(e=>e.src===r.src))continue;const e=impEntry(r,cur.type);
+    for(const r of rows){if(S.ledger.some(e=>e.src===r.src))continue;
+      if(r.fix){await updateDoc(doc(db,"ledger",r.fix),{date:r.date,src:r.src});continue}
+      const e=impEntry(r,cur.type);
       if(r.pl&&e.kind==="expense"&&!e.hist){const x=S.planned.find(y=>y.id===r.pl&&!y.paid);if(x){const ref=await A.addLe({...e,plannedId:x.id});await markPaid(x,ref.id,e.date,e.amount);continue}}
       if(e.kind!=="deposit"||e.hist){await A.addLe(e);continue}
       let left=e.amount,tag=e.src;
